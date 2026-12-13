@@ -16,3 +16,25 @@ ingest:
   chunk_size: 10000       # Packets processed per streaming chunk before flushing expired flows
   flush_interval: 2.0     # Seconds between live-capture queue flushes
   max_active_flows: 100000
+
+detections:
+  port_scan:
+    window_seconds: 60.0
+    distinct_ports_threshold: 20
+    distinct_hosts_threshold: 15
+    failed_ratio_min: 0.5
+
+  beaconing:
+    min_connections: 8
+    max_cv: 0.20
+    min_interval_seconds: 1.0
+    outbound_only: true
+
+  exfiltration:
+    min_upload_bytes: 10485760   # 10 MB
+    min_out_in_ratio: 5.0
+    zscore_threshold: 3.0
+    work_start_hour: 8           # UTC
+    work_end_hour: 19            # UTC
+    off_hours_score_boost: 10.0
+    rare_dst_score_boost: 10.0
