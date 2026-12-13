@@ -1,0 +1,18 @@
+# Network Traffic Analyzer - Default Configuration
+# Used by ingestion, flow aggregation, and downstream detection modules.
+
+internal_subnets:
+  - "10.0.0.0/8"
+  - "172.16.0.0/12"
+  - "192.168.0.0/16"
+  - "fc00::/7"
+  - "fe80::/10"
+
+flows:
+  active_timeout: 120.0   # Max flow duration in seconds before splitting
+  idle_timeout: 30.0      # Max inactivity gap in seconds before splitting
+
+ingest:
+  chunk_size: 10000       # Packets processed per streaming chunk before flushing expired flows
+  flush_interval: 2.0     # Seconds between live-capture queue flushes
+  max_active_flows: 100000
