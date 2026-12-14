@@ -18,6 +18,17 @@ ingest:
   max_active_flows: 100000
 
 detections:
+  dns_tunnel:
+    min_queries: 20
+    max_qname_length: 60
+    min_entropy: 3.5
+    nxdomain_ratio: 0.5
+    window_seconds: 300.0
+
+  arp_spoof:
+    min_mac_claims: 2
+    window_seconds: 300.0
+
   port_scan:
     window_seconds: 60.0
     distinct_ports_threshold: 20
