@@ -1,137 +1,131 @@
-"""Port scan (vertical) and host sweep (horizontal) flow-based detector."""
+"""Vertical and horizontal port-scan flow detection."""
 
 from __future__ import annotations
 
-import uuid
 from typing import Any
 
 import pandas as pd
 
-from contracts import (
-    COL_BYTES_REV,
-    COL_DST_IP,
-    COL_DST_PORT,
-    COL_END_TS,
-    COL_FLOW_ID,
-    COL_PACKETS,
-    COL_SRC_IP,
-    COL_START_TS,
-    COL_TCP_FLAGS,
-    Alert,
-    PacketStore,
-    Severity,
-)
-
-
-def _get_threshold(cfg: dict[str, Any], key: str, default: Any) -> Any:
-    """Safely lookup configuration keys under detections.port_scan or top-level."""
-    if not cfg:
-        return default
-    det_sec = cfg.get("detections", {})
-    if isinstance(det_sec, dict):
-        ps_sec = det_sec.get("port_scan", {})
-        if isinstance(ps_sec, dict) and key in ps_sec and ps_sec[key] is not None:
-            return ps_sec[key]
-    ps_top = cfg.get("port_scan", {})
-    if isinstance(ps_top, dict) and key in ps_top and ps_top[key] is not None:
-        return ps_top[key]
-    return cfg.get(key, default)
-
-
-def _is_failed_flow(row: pd.Series) -> bool:
-    """Identify failed/unanswered connection attempts (RST, ACK without SYN, or 1-pkt no-reply)."""
-    flags = str(row.get(COL_TCP_FLAGS, "")).upper()
-    if "R" in flags:
-        return True
-    if "A" in flags and "S" not in flags:
-        return True
-    if int(row.get(COL_PACKETS, 0)) <= 1 and int(row.get(COL_BYTES_REV, 0)) == 0:
-        return True
-    return False
-
-
-def _score_to_severity(score: float) -> Severity:
-    if score >= 85:
-        return "critical"
-    if score >= 70:
-        return "high"
-    if score >= 50:
-        return "med"
-    return "low"
+from contracts import Alert, PacketStore
+from detections.flow.common import cfg_value, deterministic_id, score, severity_for_score
 
 
 def detect(flows: pd.DataFrame, packets: PacketStore, cfg: dict[str, Any]) -> list[Alert]:
-    """Detect vertical port scans and horizontal host sweeps within time windows."""
-    if flows is None or flows.empty:
+    """Detect one source scanning many ports or hosts within a rolling window."""
+    required = {"start_ts", "end_ts", "src_ip", "dst_ip", "dst_port", "packets"}
+    if flows is None or not isinstance(flows, pd.DataFrame) or flows.empty:
+        return []
+    if not required.issubset(flows.columns):
         return []
 
-    window_sec = float(_get_threshold(cfg, "window_seconds", 60.0))
-    port_threshold = int(_get_threshold(cfg, "distinct_ports_threshold", 20))
-    host_threshold = int(_get_threshold(cfg, "distinct_hosts_threshold", 15))
-    failed_ratio_min = float(_get_threshold(cfg, "failed_ratio_min", 0.5))
-
     df = flows.copy()
-    df["_time_bucket"] = (df[COL_START_TS] // window_sec) * window_sec
-    df["_is_failed"] = df.apply(_is_failed_flow, axis=1)
+    if "bytes_rev" not in df.columns:
+        df["bytes_rev"] = 0
+    if "tcp_flags" not in df.columns:
+        df["tcp_flags"] = ""
+
+    df["start_ts"] = pd.to_numeric(df["start_ts"], errors="coerce")
+    df["end_ts"] = pd.to_numeric(df["end_ts"], errors="coerce")
+    df["dst_port"] = pd.to_numeric(df["dst_port"], errors="coerce").fillna(0).astype(int)
+    df["packets"] = pd.to_numeric(df["packets"], errors="coerce").fillna(0).astype(int)
+    df["bytes_rev"] = pd.to_numeric(df["bytes_rev"], errors="coerce").fillna(0)
+    df = df.dropna(subset=["start_ts", "end_ts", "src_ip", "dst_ip"])
+    if df.empty:
+        return []
+
+    window = float(cfg_value(
+        cfg,
+        "port_scan",
+        "window_sec",
+        cfg_value(cfg, "port_scan", "window_seconds", 60.0),
+    ))
+    vertical_ports = int(cfg_value(cfg, "port_scan", "vertical_ports", cfg_value(cfg, "port_scan", "distinct_ports_threshold", 20)))
+    horizontal_hosts = int(cfg_value(cfg, "port_scan", "horizontal_hosts", cfg_value(cfg, "port_scan", "distinct_hosts_threshold", 20)))
+    failed_ratio_min = float(cfg_value(cfg, "port_scan", "min_failed_ratio", cfg_value(cfg, "port_scan", "failed_ratio_min", 0.7)))
+    window = max(window, 0.001)
+
+    flags = df["tcp_flags"].fillna("").astype(str).str.upper()
+    df["_failed"] = (
+        flags.str.contains("R", regex=False)
+        | (flags.str.contains("A", regex=False) & ~flags.str.contains("S", regex=False))
+        | ((df["packets"] <= 1) & (df["bytes_rev"] == 0))
+    )
 
     alerts: list[Alert] = []
+    seen: set[tuple[str, str, str]] = set()
+    for src, src_group in df.groupby("src_ip", sort=False):
+        ordered = src_group.sort_values("start_ts")
+        timestamps = ordered["start_ts"].to_numpy(dtype=float)
+        left = 0
+        for right, ts in enumerate(timestamps):
+            while left <= right and ts - timestamps[left] > window:
+                left += 1
+            window_group = ordered.iloc[left:right + 1]
 
-    for (src_ip, _), group in df.groupby([COL_SRC_IP, "_time_bucket"], sort=False):
-        distinct_ports = int(group[COL_DST_PORT].nunique())
-        distinct_hosts = int(group[COL_DST_IP].nunique())
-        total_flows = len(group)
-        failed_flows = int(group["_is_failed"].sum())
-        failed_ratio = failed_flows / total_flows if total_flows > 0 else 0.0
+            for dst, target in window_group.groupby("dst_ip", sort=False):
+                distinct_ports = int(target["dst_port"].nunique())
+                if right == len(timestamps) - 1 and distinct_ports >= vertical_ports:
+                    failed_ratio = float(target["_failed"].mean())
+                    if failed_ratio >= failed_ratio_min:
+                        ts_start = float(target["start_ts"].min())
+                        ts_end = float(target["end_ts"].max())
+                        identity = (str(src), "vertical", str(dst))
+                        if identity not in seen:
+                            seen.add(identity)
+                            related = target["flow_id"].astype(str).tolist() if "flow_id" in target else target.index.astype(str).tolist()
+                            alarm_score = score(45.0 + min(30.0, distinct_ports / vertical_ports * 15.0) + failed_ratio * 25.0)
+                            alerts.append(Alert(
+                                id=deterministic_id("port_scan", str(src), str(dst), ts_start, ts_end),
+                                type="port_scan",
+                                severity=severity_for_score(alarm_score),
+                                score=alarm_score,
+                                ts_start=ts_start,
+                                ts_end=ts_end,
+                                src=str(src),
+                                dst=str(dst),
+                                evidence={
+                                    "scan_type": "vertical",
+                                    "distinct_ports": distinct_ports,
+                                    "distinct_hosts": 1,
+                                    "window": window,
+                                    "failed_ratio": round(failed_ratio, 4),
+                                    "sample targets": [str(dst)],
+                                },
+                                description=f"Vertical port scan detected from {src} against {dst}.",
+                                related_flow_ids=related,
+                            ))
 
-        is_vertical = distinct_ports >= port_threshold
-        is_horizontal = distinct_hosts >= host_threshold
-
-        high_volume = total_flows >= max(port_threshold, host_threshold) * 1.5
-        if (is_vertical or is_horizontal) and (failed_ratio >= failed_ratio_min or high_volume):
-            if is_vertical and is_horizontal:
-                scan_subtype = "Vertical & Horizontal Scan"
-            elif is_vertical:
-                scan_subtype = "Vertical Port Scan"
-            else:
-                scan_subtype = "Horizontal Host Sweep"
-
-            ratio_factor = max(
-                distinct_ports / max(1, port_threshold),
-                distinct_hosts / max(1, host_threshold),
-            )
-            raw_score = 45.0 + min(30.0, ratio_factor * 15.0) + (failed_ratio * 25.0)
-            score = round(min(100.0, max(0.0, raw_score)), 2)
-
-            unique_targets = group[COL_DST_IP].unique().tolist()
-            dst_label = str(unique_targets[0]) if len(unique_targets) == 1 else f"{len(unique_targets)} hosts"
-            related_ids = group[COL_FLOW_ID].astype(str).tolist()
-
-            alerts.append(
-                Alert(
-                    id=f"ps-{uuid.uuid4().hex[:12]}",
-                    type="port_scan",
-                    severity=_score_to_severity(score),
-                    score=score,
-                    ts_start=float(group[COL_START_TS].min()),
-                    ts_end=float(group[COL_END_TS].max()),
-                    src=str(src_ip),
-                    dst=dst_label,
-                    evidence={
-                        "scan_subtype": scan_subtype,
-                        "distinct_ports": distinct_ports,
-                        "distinct_hosts": distinct_hosts,
-                        "total_flows": total_flows,
-                        "failed_flows": failed_flows,
-                        "failed_ratio": round(failed_ratio, 3),
-                        "sample_ports": sorted(group[COL_DST_PORT].unique().tolist())[:15],
-                        "sample_hosts": [str(ip) for ip in unique_targets[:10]],
-                    },
-                    description=(
-                        f"{scan_subtype} detected from {src_ip}: probed {distinct_ports} distinct "
-                        f"ports across {distinct_hosts} hosts ({failed_flows}/{total_flows} failed flows)."
-                    ),
-                    related_flow_ids=related_ids,
-                )
-            )
-
+            for port, target in window_group.groupby("dst_port", sort=False):
+                distinct_hosts = int(target["dst_ip"].nunique())
+                if right == len(timestamps) - 1 and distinct_hosts >= horizontal_hosts:
+                    failed_ratio = float(target["_failed"].mean())
+                    if failed_ratio >= failed_ratio_min:
+                        ts_start = float(target["start_ts"].min())
+                        ts_end = float(target["end_ts"].max())
+                        hosts = sorted(target["dst_ip"].astype(str).unique().tolist())
+                        identity = (str(src), "horizontal", str(port))
+                        if identity not in seen:
+                            seen.add(identity)
+                            related = target["flow_id"].astype(str).tolist() if "flow_id" in target else target.index.astype(str).tolist()
+                            alarm_score = score(45.0 + min(30.0, distinct_hosts / horizontal_hosts * 15.0) + failed_ratio * 25.0)
+                            alerts.append(Alert(
+                                id=deterministic_id("port_scan", str(src), f"{len(hosts)} hosts", ts_start, ts_end),
+                                type="port_scan",
+                                severity=severity_for_score(alarm_score),
+                                score=alarm_score,
+                                ts_start=ts_start,
+                                ts_end=ts_end,
+                                src=str(src),
+                                dst=f"{len(hosts)} hosts",
+                                evidence={
+                                    "scan_type": "horizontal",
+                                    "distinct_ports": 1,
+                                    "distinct_hosts": distinct_hosts,
+                                    "window": window,
+                                    "failed_ratio": round(failed_ratio, 4),
+                                    "sample targets": hosts[:10],
+                                },
+                                description=f"Horizontal port scan detected from {src} on port {int(port)}.",
+                                related_flow_ids=related,
+                            ))
     return alerts
