@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import pandas as pd
+import pytest
+import importlib
+from pathlib import Path
 
 from contracts import (
     COL_BYTES_FWD,
@@ -189,3 +192,182 @@ def test_exfiltration_detection() -> None:
     assert alerts[0].src == "10.0.0.55"
     assert alerts[0].evidence["off_hours"] is True
     assert alerts[0].evidence["rare_destination"] is True
+
+
+def test_port_scan_horizontal_boundary_empty_and_single() -> None:
+    cfg = {
+        "port_scan": {
+            "window_sec": 60,
+            "horizontal_hosts": 2,
+            "vertical_ports": 20,
+            "min_failed_ratio": 1.0,
+        }
+    }
+    rows = [
+        _make_flow(
+            flow_id=f"h-{i}",
+            start_ts=1700002000.0 + i,
+            end_ts=1700002000.5 + i,
+            src_ip="10.0.0.77",
+            dst_ip=f"10.0.0.{i + 1}",
+            dst_port=22,
+            packets=1,
+            bytes_rev=0,
+            tcp_flags="S",
+        )
+        for i in range(2)
+    ]
+    alerts = detect_port_scan(pd.DataFrame(rows, columns=FLOW_COLS), PacketStore(), cfg)
+    assert len(alerts) == 1
+    assert alerts[0].evidence["scan_type"] == "horizontal"
+    assert alerts[0].evidence["distinct_hosts"] == 2
+    assert alerts[0].evidence["failed_ratio"] == 1.0
+
+    assert detect_port_scan(pd.DataFrame(columns=FLOW_COLS), PacketStore(), cfg) == []
+    assert detect_port_scan(pd.DataFrame([rows[0]], columns=FLOW_COLS), PacketStore(), cfg) == []
+
+
+def test_beaconing_boundary_whitelist_and_empty() -> None:
+    cfg = {
+        "beaconing": {
+            "min_connections": 8,
+            "max_cv": 0.2,
+            "min_interval": 5,
+            "max_interval": 3600,
+            "whitelist": ["129.6.15.28", "123"],
+        }
+    }
+    rows = []
+    for i in range(8):
+        ts = 1700003000.0 + i * 5.0 + (0.8 if i % 2 else -0.8)
+        rows.append(
+            _make_flow(
+                flow_id=f"b-{i}",
+                start_ts=ts,
+                end_ts=ts + 0.2,
+                src_ip="10.0.0.8",
+                dst_ip="198.51.100.8",
+                dst_port=443,
+                bytes_fwd=100,
+                bytes_rev=100,
+            )
+        )
+    alerts = detect_beaconing(pd.DataFrame(rows, columns=FLOW_COLS), PacketStore(), cfg)
+    assert len(alerts) == 1
+    assert alerts[0].evidence["n_connections"] == 8
+    assert alerts[0].evidence["mean_interval"] >= 5.0
+
+    whitelist_rows = [
+        _make_flow(
+            flow_id=f"ntp-{i}",
+            start_ts=1700004000.0 + i * 60,
+            end_ts=1700004000.2 + i * 60,
+            src_ip="10.0.0.20",
+            dst_ip="129.6.15.28",
+            dst_port=123,
+            proto="UDP",
+        )
+        for i in range(8)
+    ]
+    assert detect_beaconing(
+        pd.DataFrame(whitelist_rows, columns=FLOW_COLS), PacketStore(), cfg
+    ) == []
+    assert detect_beaconing(pd.DataFrame(columns=FLOW_COLS), PacketStore(), cfg) == []
+    assert detect_beaconing(
+        pd.DataFrame([whitelist_rows[0]], columns=FLOW_COLS), PacketStore(), cfg
+    ) == []
+
+
+def test_exfiltration_threshold_empty_single_and_normal_browsing() -> None:
+    cfg = {
+        "exfiltration": {
+            "min_bytes": 50 * 1024 * 1024,
+            "min_ratio": 10,
+            "zscore": 3,
+            "work_hours": {"start": 8, "end": 19},
+        }
+    }
+    boundary_ts = 1700001000.0
+    boundary = [
+        _make_flow(
+            flow_id="exfil-boundary",
+            start_ts=boundary_ts,
+            end_ts=boundary_ts + 60,
+            src_ip="10.0.0.55",
+            dst_ip="203.0.113.55",
+            bytes_fwd=50 * 1024 * 1024,
+            bytes_rev=5 * 1024 * 1024,
+        )
+    ]
+    alerts = detect_exfiltration(pd.DataFrame(boundary, columns=FLOW_COLS), PacketStore(), cfg)
+    assert len(alerts) == 1
+    assert alerts[0].evidence["bytes_out"] == 50 * 1024 * 1024
+    assert alerts[0].evidence["ratio"] == 10
+
+    normal = [
+        _make_flow(
+            flow_id=f"browse-{i}",
+            start_ts=boundary_ts + i * 10,
+            end_ts=boundary_ts + i * 10 + 5,
+            src_ip="10.0.0.12",
+            dst_ip="93.184.216.34",
+            bytes_fwd=1000,
+            bytes_rev=5000,
+        )
+        for i in range(5)
+    ]
+    assert detect_exfiltration(
+        pd.DataFrame(normal, columns=FLOW_COLS), PacketStore(), cfg
+    ) == []
+    assert detect_exfiltration(pd.DataFrame(columns=FLOW_COLS), PacketStore(), cfg) == []
+    assert detect_exfiltration(
+        pd.DataFrame([normal[0]], columns=FLOW_COLS), PacketStore(), cfg
+    ) == []
+
+
+def test_flow_alerts_end_to_end_manager_contract() -> None:
+    candidate_modules = [
+        "alerts.alert_manager",
+        "alerts",
+        "detections.alerts",
+    ]
+    manager = None
+    for module_name in candidate_modules:
+        try:
+            module = importlib.import_module(module_name)
+        except (ImportError, ModuleNotFoundError):
+            continue
+        for function_name in (
+            "process_alerts",
+            "manage_alerts",
+            "deduplicate_and_sort",
+            "add_alerts",
+        ):
+            if callable(getattr(module, function_name, None)):
+                manager = getattr(module, function_name)
+                break
+        if manager is not None:
+            break
+    if manager is None:
+        pytest.skip("Member 3 alert manager module is not present")
+
+    alert = detect_exfiltration(
+        pd.DataFrame(
+            [
+                _make_flow(
+                    flow_id="e2e",
+                    start_ts=1700017200.0,
+                    end_ts=1700017260.0,
+                    src_ip="10.0.0.55",
+                    dst_ip="203.0.113.200",
+                    bytes_fwd=50 * 1024 * 1024,
+                    bytes_rev=100,
+                )
+            ],
+            columns=FLOW_COLS,
+        ),
+        PacketStore(),
+        {"exfiltration": {"min_bytes": 10 * 1024 * 1024, "min_ratio": 10}},
+    )
+    processed = manager(alert)
+    assert isinstance(processed, list)
